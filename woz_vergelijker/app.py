@@ -29,7 +29,7 @@ def main():
         if not postcode or not huisnummer:
             st.error("Vul a.u.b. ten minste een postcode en huisnummer in.")
         else:
-            with st.spinner('Data aan het ophalen...'):
+            with st.spinner('Adres opzoeken en doelwoning scrapen (dit kan een halve minuut duren)...'):
                 doel_woning = ophalen_doel_woning(postcode, huisnummer, toevoeging)
 
             if niet_gevonden(doel_woning):
@@ -38,8 +38,9 @@ def main():
 
             toon_doel_woning(doel_woning)
 
-            with st.spinner('Vergelijking aan het genereren met 50 woningen...'):
-                vergelijkings_data = genereer_vergelijkings_data(doel_woning, doel_woning['woonplaats'], 50)
+            aantal_referenties = 50
+            with st.spinner(f'Live referentiewoningen aan het scrapen via de browser ({aantal_referenties} woningen). Dit kan even duren...'):
+                vergelijkings_data = genereer_vergelijkings_data(doel_woning, doel_woning['woonplaats'], aantal_referenties)
                 df = verwerk_vergelijkingsdata(doel_woning, vergelijkings_data)
 
             toon_visualisaties(df)
