@@ -18,6 +18,7 @@ def fetch_locatie_info(postcode, huisnummer, toevoeging=""):
                 doc = docs[0]
                 return {
                     "adres": doc.get('weergavenaam'),
+                    "straat": doc.get('straatnaam'),
                     "postcode": doc.get('postcode'),
                     "huisnummer": doc.get('huisnummer'),
                     "woonplaats": doc.get('woonplaatsnaam'),
@@ -66,44 +67,68 @@ def probeer_woz_scrape(bag_id):
 
 def genereer_vergelijkings_data(doel_woning, woonplaats, aantal=50):
     """
-    Haalt ECHTE adressen uit dezelfde woonplaats via PDOK locatieserver
-    en schraapt expliciet ELK ADRES via de browser (Playwright), inclusief
-    cookie-sessies en invoer. Mocht het echt niet bestaan, geven we Onbekend/0.
-    Geen random fallbacks meer!
+    Haalt ECHTE adressen op in de nabijheid van het doeladres via PDOK locatieserver.
+    Probeert eerst dezelfde postcode, dan dezelfde straat, en tenslotte dezelfde woonplaats,
+    om zo te garanderen dat woningen lokaal en vergelijkbaar zijn.
+    Vervolgens schraapt het expliciet ELK ADRES via de browser (Playwright).
     """
     import json
     import asyncio
 
-    adressen = []
-    # Haal maximaal 'aantal' echte adressen in woonplaats
-    url = "https://api.pdok.nl/bzk/locatieserver/search/v3_1/free"
-    params = {
-        "q": "type:adres",
-        "fq": f"woonplaatsnaam:{woonplaats}",
-        "rows": aantal,
-        "fl": "weergavenaam,straatnaam,huisnummer,postcode,woonplaatsnaam,nummeraanduiding_id"
-    }
-    try:
-        res = requests.get(url, params=params, timeout=5)
-        if res.status_code == 200:
-            data = res.json()
-            docs = data.get('response', {}).get('docs', [])
-            for doc in docs:
-                adressen.append({
-                    "adres": doc.get('weergavenaam'),
-                    "straat": doc.get('straatnaam'),
-                    "huisnummer": doc.get('huisnummer'),
-                    "postcode": doc.get('postcode'),
-                    "woonplaats": doc.get('woonplaatsnaam'),
-                    "bag_id": doc.get('nummeraanduiding_id')
-                })
-    except:
-        pass
+    doel_bag = doel_woning.get("bag_id")
+    doel_postcode = doel_woning.get("postcode")
+    doel_straat = doel_woning.get("straat")
+
+    adressen_dict = {} # Dict by bag_id to keep unique items
+
+    def fetch_adressen_met_fq(fq_str, rows):
+        url = "https://api.pdok.nl/bzk/locatieserver/search/v3_1/free"
+        params = {
+            "q": "type:adres",
+            "fq": fq_str,
+            "rows": rows,
+            "fl": "weergavenaam,straatnaam,huisnummer,postcode,woonplaatsnaam,nummeraanduiding_id"
+        }
+        try:
+            res = requests.get(url, params=params, timeout=5)
+            if res.status_code == 200:
+                docs = res.json().get('response', {}).get('docs', [])
+                for doc in docs:
+                    bag_id = doc.get('nummeraanduiding_id')
+                    # Sla het doel adres zelf over
+                    if bag_id and bag_id != doel_bag and bag_id not in adressen_dict:
+                        adressen_dict[bag_id] = {
+                            "adres": doc.get('weergavenaam'),
+                            "straat": doc.get('straatnaam'),
+                            "huisnummer": doc.get('huisnummer'),
+                            "postcode": doc.get('postcode'),
+                            "woonplaats": doc.get('woonplaatsnaam'),
+                            "bag_id": bag_id
+                        }
+        except:
+            pass
+
+    # 1. Probeer eerst exact dezelfde postcode (zo lokaal mogelijk)
+    if doel_postcode:
+        fetch_adressen_met_fq(f"postcode:{doel_postcode}", aantal)
+
+    # 2. Vul aan met adressen in dezelfde straat en woonplaats
+    if len(adressen_dict) < aantal and doel_straat:
+        fetch_adressen_met_fq(f"straatnaam:\"{doel_straat}\" AND woonplaatsnaam:\"{woonplaats}\"", aantal)
+
+    # 3. Vul aan met de rest van de woonplaats als er nog steeds tekort is
+    if len(adressen_dict) < aantal * 2: # we halen meer op dan nodig om te kunnen filteren op vergelijkbaarheid
+        fetch_adressen_met_fq(f"woonplaatsnaam:\"{woonplaats}\"", aantal * 2)
+
+    adressen = list(adressen_dict.values())[:aantal * 2] # Beperk tot max 100 voor snelheid
 
     if not adressen:
         return []
 
     woningen = []
+
+    doel_opp = int(doel_woning.get('oppervlakte') or 0)
+    doel_bouwjaar = int(doel_woning.get('bouwjaar') or 0)
 
     try:
         from playwright.sync_api import sync_playwright
@@ -169,18 +194,32 @@ def genereer_vergelijkings_data(doel_woning, woonplaats, aantal=50):
                 except:
                     pass
 
+                # Bereken een ruwe vergelijkbaarheidsscore (afwijking in opp/bouwjaar)
+                # Lager is beter / meer vergelijkbaar
+                diff_opp = abs(oppervlakte - doel_opp) if oppervlakte else 999
+                diff_bouwjaar = abs(bouwjaar - doel_bouwjaar) if bouwjaar else 999
+                score = diff_opp + (diff_bouwjaar * 2) # Bouwjaar telt iets zwaarder
+
                 woningen.append({
                     "Adres": doc['adres'].split(',')[0],
                     "Woonplaats": doc['woonplaats'],
                     "Oppervlakte (m2)": oppervlakte,
                     "Bouwjaar": bouwjaar,
                     "WOZ Waarde (€)": woz_waarde,
-                    "Energielabel": label
+                    "Energielabel": label,
+                    "Score": score
                 })
 
             browser.close()
     except Exception as e:
         print("Bulk scraping error:", e)
+
+    # Sorteer op vergelijkbaarheid en pak de top `aantal`
+    woningen = sorted(woningen, key=lambda x: x["Score"])[:aantal]
+
+    # Remove the internal score before returning
+    for w in woningen:
+        w.pop("Score", None)
 
     return woningen
 
@@ -235,6 +274,8 @@ def ophalen_doel_woning(postcode, huisnummer, toevoeging=""):
     # Defaults in case not found or api fails
     result = {
         "adres": f"{postcode} {huisnummer}",
+        "straat": "Onbekend",
+        "postcode": postcode,
         "woonplaats": "Onbekend",
         "gemeente": "Onbekend",
         "bag_id": None,
@@ -247,6 +288,8 @@ def ophalen_doel_woning(postcode, huisnummer, toevoeging=""):
 
     if loc:
         result["adres"] = loc["adres"]
+        result["straat"] = loc.get("straat", loc.get("adres").split(" ")[0])
+        result["postcode"] = loc["postcode"]
         result["woonplaats"] = loc["woonplaats"]
         result["gemeente"] = loc["gemeente"]
         result["bag_id"] = loc["bag_id"]
